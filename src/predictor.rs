@@ -19,6 +19,7 @@ pub const HALF_LIFE_DAYS: f64 = 42.0;
 pub const BACKTEST_EVAL_DAYS: usize = 20;
 pub const BACKTEST_MIN_TRAIN_DAYS: usize = 15;
 pub const BACKTEST_CHECKPOINTS: [usize; 4] = [8 * 60 + 30, 9 * 60, 9 * 60 + 15, 9 * 60 + 30];
+const MAX_SMOOTHED_STEP_DROP: f64 = 60.0; // physically impossible 1-min drop after 3-min median despike (catches stuck-sensor cliffs)
 
 const INFLUX_QUERY_TIMEOUT: Duration = Duration::from_secs(25);
 
@@ -322,6 +323,13 @@ pub fn build_day_curves(points: &[(DateTime<Utc>, f64)]) -> Vec<DayCurve> {
         if drop_total < 150.0 {
             continue; // skip holidays / dead days
         }
+        let max_step_drop = smoothed
+            .windows(2)
+            .map(|w| w[0] - w[1])
+            .fold(0.0_f64, f64::max);
+        if max_step_drop > MAX_SMOOTHED_STEP_DROP {
+            continue; // skip stuck-sensor / scraper-stall cliff days
+        }
 
         let full_min = raw
             .iter()
@@ -595,7 +603,8 @@ impl PredictorModel {
         let p50_ens = weighted_quantile(&hit_mins, &hit_w, 0.5);
         let p80 = weighted_quantile(&hit_mins, &hit_w, 0.8);
 
-        let pred_min = point_min.or(p50_ens);
+        // Use ensemble conditional median so P20 <= pred <= P80 always holds and flat midday plateaus can't cause wild jumps.
+        let pred_min = p50_ens.or(point_min);
         let remaining_mins = pred_min.map(|m| (m - min_of_day as f64).max(0.0));
 
         Some(Prediction {
@@ -849,5 +858,80 @@ mod tests {
         let t3 = Shanghai.with_ymd_and_hms(2026, 11, 25, 9, 37, 0).unwrap();
         let _ = tracker.record(t3, 0);
         assert_eq!(tracker.locked_full_min, Some(9 * 60 + 37));
+    }
+
+    #[test]
+    fn prediction_stays_within_p20_p80_on_flat_midday_plateau() {
+        // Construct a template that drops fast until 10:30 (cum=400), then crawls very slowly (+0.1/min) to 12:30 (cum=412).
+        // With member_scales spanning [0.85..1.15], when s_now=405 at 07:30, scale=1.0 barely crosses in the flat tail (~11:20),
+        // whereas ensemble hit members cross much earlier (~10:15-10:25). pred_min must stay within [p20, p80].
+        let mut cum = vec![0.0; GRID_LEN];
+        for t in REF_START_IDX..GRID_LEN {
+            let dt = t - REF_START_IDX;
+            cum[t] = if dt <= 180 {
+                (dt as f64) * (400.0 / 180.0)
+            } else {
+                400.0 + ((dt - 180) as f64) * 0.1
+            };
+        }
+        let tpl = GroupTemplate {
+            cum_demand: cum,
+            sample_days: 6,
+            member_scales: vec![
+                (0.85, 1.0),
+                (0.92, 1.0),
+                (1.00, 1.0),
+                (1.06, 1.0),
+                (1.10, 1.0),
+                (1.15, 1.0),
+            ],
+        };
+        let model = PredictorModel {
+            built_date: NaiveDate::from_ymd_opt(2026, 11, 26).unwrap(),
+            total_workdays: 6,
+            groups: [tpl.clone(), tpl.clone(), tpl],
+        };
+
+        let pred = model
+            .predict_at(Weekday::Thu, 7 * 60 + 30, 405.0, None)
+            .expect("prediction");
+        let p20 = pred.p20_full_min.expect("p20");
+        let p50 = pred.predicted_full_min.expect("pred");
+        let p80 = pred.p80_full_min.expect("p80");
+        assert!(
+            p20 <= p50 && p50 <= p80,
+            "expected p20 ({p20:.1}) <= pred ({p50:.1}) <= p80 ({p80:.1})"
+        );
+    }
+
+    #[test]
+    fn build_day_curves_rejects_stuck_sensor_cliff() {
+        let mut pts = Vec::new();
+        let dt_good = NaiveDate::from_ymd_opt(2026, 11, 12).unwrap();
+        let dt_stuck = NaiveDate::from_ymd_opt(2026, 10, 29).unwrap();
+
+        for i in 0..GRID_LEN {
+            let m = START_MIN + i;
+            let sh_good = Shanghai
+                .with_ymd_and_hms(dt_good.year(), dt_good.month(), dt_good.day(), (m / 60) as u32, (m % 60) as u32, 0)
+                .unwrap();
+            let v_good = (480.0 - 2.5 * i.saturating_sub(30) as f64).max(0.0);
+            pts.push((sh_good.with_timezone(&Utc), v_good));
+
+            let sh_stuck = Shanghai
+                .with_ymd_and_hms(dt_stuck.year(), dt_stuck.month(), dt_stuck.day(), (m / 60) as u32, (m % 60) as u32, 0)
+                .unwrap();
+            // Stuck at 492 until 08:58 (idx 118), then sudden 172-car cliff to 320
+            let v_stuck = if i < 119 {
+                492.0
+            } else {
+                (320.0 - 5.0 * (i - 119) as f64).max(0.0)
+            };
+            pts.push((sh_stuck.with_timezone(&Utc), v_stuck));
+        }
+
+        let curves = build_day_curves(&pts);
+        assert_eq!(curves.len(), 1);
+        assert_eq!(curves[0].date, dt_good);
     }
 }
