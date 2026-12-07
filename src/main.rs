@@ -346,12 +346,14 @@ async fn run_scraper(config: AppConfig) -> Result<()> {
                         .find(|a| location_for(a.area_code) == TARGET_LOCATION)
                 {
                     let smoothed_free = tracker.record(now_sh, b25.area_free_space_num);
+                    let obs_rate = tracker.recent_drop_rate_per_min(now_sh.timestamp());
                     if let Some(ref m) = model
                         && let Some(pred) = m.predict_at(
                             now_sh.weekday(),
                             now_min,
                             smoothed_free,
                             tracker.locked_full_min,
+                            obs_rate,
                         )
                     {
                         let eta = pred

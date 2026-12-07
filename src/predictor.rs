@@ -20,6 +20,12 @@ pub const BACKTEST_EVAL_DAYS: usize = 20;
 pub const BACKTEST_MIN_TRAIN_DAYS: usize = 15;
 pub const BACKTEST_CHECKPOINTS: [usize; 4] = [8 * 60 + 30, 9 * 60, 9 * 60 + 15, 9 * 60 + 30];
 const MAX_SMOOTHED_STEP_DROP: f64 = 60.0; // physically impossible 1-min drop after 3-min median despike (catches stuck-sensor cliffs)
+const LOCAL_RATE_WINDOW_MINS: usize = 10;
+const LOCAL_RATE_MIN_SPAN_SECS: i64 = 5 * 60;
+const LOCAL_RATE_MAX_SPAN_SECS: i64 = 13 * 60;
+const LOCAL_RATE_HISTORY_SECS: i64 = 15 * 60;
+const LOCAL_RATE_BLEND_ALPHA: f64 = 0.6;
+const LOCAL_RATE_DECAY_TAU_MINS: f64 = 15.0;
 
 const INFLUX_QUERY_TIMEOUT: Duration = Duration::from_secs(25);
 
@@ -33,7 +39,7 @@ pub struct DayCurve {
 
 #[derive(Debug, Clone)]
 pub struct GroupTemplate {
-    pub cum_demand: Vec<f64>,    // len = GRID_LEN, cumulative uncensored demand from 07:30
+    pub r_smooth: Vec<f64>,      // len = GRID_LEN, smoothed uncensored per-minute demand rate
     pub sample_days: usize,
     pub member_scales: Vec<(f64, f64)>, // (relative_scale, time_weight) for empirical uncertainty
 }
@@ -71,7 +77,8 @@ pub struct BacktestCheckpointReport {
 #[derive(Debug, Default)]
 pub struct LiveTracker {
     pub active_date: Option<NaiveDate>,
-    pub recent_samples: VecDeque<(i64, f64)>, // (unix_secs, free_spaces), last 3 minutes
+    pub recent_samples: VecDeque<(i64, f64)>,   // (unix_secs, free_spaces), last 3 minutes
+    pub smoothed_history: VecDeque<(i64, f64)>, // (unix_secs, smoothed_free), last 15 minutes
     pub locked_full_min: Option<usize>,
 }
 
@@ -81,6 +88,7 @@ impl LiveTracker {
         if self.active_date != Some(today) {
             self.active_date = Some(today);
             self.recent_samples.clear();
+            self.smoothed_history.clear();
             self.locked_full_min = None;
         }
         let ts = now_shanghai.timestamp();
@@ -95,11 +103,41 @@ impl LiveTracker {
         let mut vals: Vec<f64> = self.recent_samples.iter().map(|&(_, v)| v).collect();
         let med = median_in_place(&mut vals).unwrap_or(free_spaces as f64);
 
+        self.smoothed_history.push_back((ts, med));
+        while let Some(&(old_ts, _)) = self.smoothed_history.front() {
+            if ts - old_ts > LOCAL_RATE_HISTORY_SECS {
+                self.smoothed_history.pop_front();
+            } else {
+                break;
+            }
+        }
+
         let min_of_day = (now_shanghai.hour() * 60 + now_shanghai.minute()) as usize;
         if free_spaces <= 0 && self.locked_full_min.is_none() && min_of_day >= START_MIN {
             self.locked_full_min = Some(min_of_day);
         }
         med
+    }
+
+    /// Observed drop rate (spaces/min) over the past ~`LOCAL_RATE_WINDOW_MINS` minutes.
+    /// Returns `None` until at least `LOCAL_RATE_MIN_SPAN_SECS` of history is accumulated.
+    pub fn recent_drop_rate_per_min(&self, now_ts: i64) -> Option<f64> {
+        let &(_, latest_val) = self.smoothed_history.back()?;
+        let target_ts = now_ts - (LOCAL_RATE_WINDOW_MINS as i64) * 60;
+        let best = self
+            .smoothed_history
+            .iter()
+            .copied()
+            .filter(|&(t, _)| {
+                let span = now_ts - t;
+                (LOCAL_RATE_MIN_SPAN_SECS..=LOCAL_RATE_MAX_SPAN_SECS).contains(&span)
+            })
+            .min_by_key(|&(t, _)| (t - target_ts).abs())?;
+        let dt_mins = (now_ts - best.0) as f64 / 60.0;
+        if dt_mins <= 0.0 {
+            return None;
+        }
+        Some(((best.1 - latest_val) / dt_mins).max(0.0))
     }
 }
 
@@ -421,7 +459,7 @@ fn build_group_template(
     let n = days.len();
     if n == 0 {
         return GroupTemplate {
-            cum_demand: vec![0.0; GRID_LEN],
+            r_smooth: vec![0.0; GRID_LEN],
             sample_days: 0,
             member_scales: Vec::new(),
         };
@@ -471,16 +509,9 @@ fn build_group_template(
         r_smooth[t] = sum / (hi - lo + 1) as f64;
     }
 
-    let mut cum_demand = vec![0.0; GRID_LEN];
-    let mut acc = 0.0;
-    for t in REF_START_IDX..GRID_LEN {
-        acc += r_smooth[t];
-        cum_demand[t] = acc;
-    }
-
     let member_scales: Vec<(f64, f64)> = day_scales.into_iter().zip(weights).collect();
     GroupTemplate {
-        cum_demand,
+        r_smooth,
         sample_days: n,
         member_scales,
     }
@@ -517,21 +548,41 @@ pub fn train_model(days: &[DayCurve], ref_date: NaiveDate) -> Option<PredictorMo
     })
 }
 
-fn first_zero_offset(s_now: f64, cum: &[f64], t_i: usize, scale: f64) -> Option<f64> {
-    let base = cum[t_i];
-    let mut prev_proj = s_now;
+fn first_zero_offset(
+    s_now: f64,
+    r_smooth: &[f64],
+    t_i: usize,
+    scale: f64,
+    obs_rate: Option<f64>,
+) -> Option<f64> {
+    let obs_v = obs_rate.filter(|v| v.is_finite() && *v > 0.0);
+    let mut proj = s_now;
     for k in 1..(GRID_LEN - t_i) {
-        let proj = s_now - scale * (cum[t_i + k] - base);
-        if proj <= 0.0 {
-            let denom = prev_proj - proj;
+        let idx = t_i + k;
+        let base_r = if idx >= REF_START_IDX {
+            scale * r_smooth[idx]
+        } else {
+            0.0
+        };
+        let step = match obs_v {
+            Some(v) if idx >= REF_START_IDX && v > base_r => {
+                let w = LOCAL_RATE_BLEND_ALPHA * (-(k as f64) / LOCAL_RATE_DECAY_TAU_MINS).exp();
+                w * v + (1.0 - w) * base_r
+            }
+            _ => base_r,
+        }
+        .max(0.0);
+        let next_proj = proj - step;
+        if next_proj <= 0.0 {
+            let denom = proj - next_proj;
             let frac = if denom > 1e-6 {
-                (prev_proj / denom).clamp(0.0, 1.0)
+                (proj / denom).clamp(0.0, 1.0)
             } else {
                 0.0
             };
             return Some((k - 1) as f64 + frac);
         }
-        prev_proj = proj;
+        proj = next_proj;
     }
     None
 }
@@ -543,6 +594,7 @@ impl PredictorModel {
         min_of_day: usize,
         s_now: f64,
         locked_full_min: Option<usize>,
+        obs_rate: Option<f64>,
     ) -> Option<Prediction> {
         if !(START_MIN..=END_MIN).contains(&min_of_day) {
             return None;
@@ -573,7 +625,7 @@ impl PredictorModel {
         let grp = &self.groups[dow_group(weekday)];
         let t_i = min_of_day - START_MIN;
 
-        let point_offset = first_zero_offset(s_now, &grp.cum_demand, t_i, 1.0);
+        let point_offset = first_zero_offset(s_now, &grp.r_smooth, t_i, 1.0, obs_rate);
         let point_min = point_offset.map(|off| min_of_day as f64 + off);
 
         // Ensemble over group's historical relative scales for will_fill_prob and P20-P80 band
@@ -584,7 +636,7 @@ impl PredictorModel {
 
         for &(scale, w) in &grp.member_scales {
             total_w += w;
-            if let Some(off) = first_zero_offset(s_now, &grp.cum_demand, t_i, scale) {
+            if let Some(off) = first_zero_offset(s_now, &grp.r_smooth, t_i, scale, obs_rate) {
                 fill_w += w;
                 hit_mins.push(min_of_day as f64 + off);
                 hit_w.push(w);
@@ -701,7 +753,13 @@ pub fn run_causal_backtest(days: &[DayCurve], eval_days: usize) -> Vec<BacktestC
             let Some(model) = train_model(&days[..idx], today.date) else {
                 continue;
             };
-            let Some(pred) = model.predict_at(today.weekday, cp, s_now, None) else {
+            let obs_rate = if t_i >= REF_START_IDX + LOCAL_RATE_WINDOW_MINS {
+                let prev = today.curve[t_i - LOCAL_RATE_WINDOW_MINS];
+                Some(((prev - s_now) / LOCAL_RATE_WINDOW_MINS as f64).max(0.0))
+            } else {
+                None
+            };
+            let Some(pred) = model.predict_at(today.weekday, cp, s_now, None, obs_rate) else {
                 continue;
             };
 
@@ -836,7 +894,7 @@ mod tests {
 
         // At 09:00 (540), if 100 cars left at 4/min -> should predict ~09:25 (565)
         let pred = model
-            .predict_at(Weekday::Mon, 9 * 60, 100.0, None)
+            .predict_at(Weekday::Mon, 9 * 60, 100.0, None, None)
             .expect("prediction");
         let fm = pred.predicted_full_min.expect("should predict full");
         assert!((fm - 565.0).abs() <= 2.5, "got {fm}");
@@ -865,17 +923,19 @@ mod tests {
         // Construct a template that drops fast until 10:30 (cum=400), then crawls very slowly (+0.1/min) to 12:30 (cum=412).
         // With member_scales spanning [0.85..1.15], when s_now=405 at 07:30, scale=1.0 barely crosses in the flat tail (~11:20),
         // whereas ensemble hit members cross much earlier (~10:15-10:25). pred_min must stay within [p20, p80].
-        let mut cum = vec![0.0; GRID_LEN];
-        for t in REF_START_IDX..GRID_LEN {
+        let mut r_smooth = vec![0.0; GRID_LEN];
+        for (t, item) in r_smooth.iter_mut().enumerate().skip(REF_START_IDX) {
             let dt = t - REF_START_IDX;
-            cum[t] = if dt <= 180 {
-                (dt as f64) * (400.0 / 180.0)
+            *item = if dt == 0 {
+                0.0
+            } else if dt <= 180 {
+                400.0 / 180.0
             } else {
-                400.0 + ((dt - 180) as f64) * 0.1
+                0.1
             };
         }
         let tpl = GroupTemplate {
-            cum_demand: cum,
+            r_smooth,
             sample_days: 6,
             member_scales: vec![
                 (0.85, 1.0),
@@ -893,7 +953,7 @@ mod tests {
         };
 
         let pred = model
-            .predict_at(Weekday::Thu, 7 * 60 + 30, 405.0, None)
+            .predict_at(Weekday::Thu, 7 * 60 + 30, 405.0, None, None)
             .expect("prediction");
         let p20 = pred.p20_full_min.expect("p20");
         let p50 = pred.predicted_full_min.expect("pred");
@@ -933,5 +993,72 @@ mod tests {
         let curves = build_day_curves(&pts);
         assert_eq!(curves.len(), 1);
         assert_eq!(curves[0].date, dt_good);
+    }
+
+    #[test]
+    fn live_tracker_computes_recent_drop_rate() {
+        let mut tracker = LiveTracker::default();
+        let base = Shanghai.with_ymd_and_hms(2026, 12, 7, 9, 30, 0).unwrap();
+        // Drop 6 cars/min over 11 minutes
+        for m in 0..=11 {
+            let ts = base + ChronoDuration::minutes(m);
+            let free = 200 - 6 * m;
+            let _ = tracker.record(ts, free);
+            if m < 5 {
+                assert!(
+                    tracker.recent_drop_rate_per_min(ts.timestamp()).is_none(),
+                    "should require >=5m span (m={m})"
+                );
+            }
+        }
+        let now = base + ChronoDuration::minutes(11);
+        let rate = tracker
+            .recent_drop_rate_per_min(now.timestamp())
+            .expect("should have 10m drop rate");
+        assert!((rate - 6.0).abs() < 0.7, "expected ~6.0/min, got {rate}");
+    }
+
+    #[test]
+    fn positive_only_local_rate_blend_catches_censored_tail_without_hurting_ramp() {
+        // Template: 2 cars/min flat tail after 09:30
+        let mut r_smooth = vec![0.0; GRID_LEN];
+        for item in r_smooth.iter_mut().skip(REF_START_IDX) {
+            *item = 2.0;
+        }
+        let tpl = GroupTemplate {
+            r_smooth,
+            sample_days: 5,
+            member_scales: vec![(1.0, 1.0)],
+        };
+        let model = PredictorModel {
+            built_date: NaiveDate::from_ymd_opt(2026, 12, 7).unwrap(),
+            total_workdays: 5,
+            groups: [tpl.clone(), tpl.clone(), tpl],
+        };
+
+        // 60 spaces left at 09:45: pure template takes 30m (-> 10:15)
+        let base = model
+            .predict_at(Weekday::Mon, 9 * 60 + 45, 60.0, None, None)
+            .unwrap()
+            .predicted_full_min
+            .unwrap();
+        // Slower obs_rate (1.0 < 2.0) must NOT slow down prediction (positive-only)
+        let slow = model
+            .predict_at(Weekday::Mon, 9 * 60 + 45, 60.0, None, Some(1.0))
+            .unwrap()
+            .predicted_full_min
+            .unwrap();
+        assert!((slow - base).abs() < 1e-6, "slow={slow} base={base}");
+
+        // Faster obs_rate (8.0 > 2.0) should pull full-time significantly earlier
+        let fast = model
+            .predict_at(Weekday::Mon, 9 * 60 + 45, 60.0, None, Some(8.0))
+            .unwrap()
+            .predicted_full_min
+            .unwrap();
+        assert!(
+            fast < base - 10.0,
+            "expected fast ({fast:.1}) to be >10m earlier than base ({base:.1})"
+        );
     }
 }
