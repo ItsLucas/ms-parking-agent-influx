@@ -1,0 +1,54 @@
+name: Predictor sync
+on:
+  push:
+    branches: [main]
+    paths: ['src/predictor.rs']
+  pull_request:
+    branches: [main]
+    paths: ['src/predictor.rs', 'examples/prediction_vectors.rs', '.github/sync.py', '.github/workflows/predictor-sync.yml']
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Validate without creating a Copilot task
+        type: boolean
+        default: true
+permissions:
+  contents: read
+concurrency:
+  group: predictor-sync-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      revision: ${{ steps.fixture.outputs.revision }}
+      vectors: ${{ steps.fixture.outputs.vectors }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: cargo test --locked
+      - id: fixture
+        shell: bash
+        run: |
+          revision=$(git log -1 --format=%H -- src/predictor.rs)
+          vectors=$(cargo run --locked --quiet --example prediction_vectors | jq -ces 'if length == 1 then .[0] else error("invalid vectors") end')
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+          echo "vectors=$vectors" >> "$GITHUB_OUTPUT"
+          PREDICTOR_SHA="$revision" VECTORS="$vectors" python3 .github/sync.py --dry-run | jq -e 'select(.model == "gpt-6.2-sol" and .base_ref == "develop" and .create_pull_request) | del(.prompt)'
+  submit:
+    needs: verify
+    if: github.repository == 'ItsLucas/ms-parking-agent-influx' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: python3 .github/sync.py
+        env:
+          GH_TOKEN: ${{ secrets.COPILOT_AGENT_TOKEN }}
+          PREDICTOR_SHA: ${{ needs.verify.outputs.revision }}
+          VECTORS: ${{ needs.verify.outputs.vectors }}
