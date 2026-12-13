@@ -164,7 +164,11 @@ async fn refresh_model_and_backtest(
         &config.influxdb.org,
         &config.influxdb.bucket,
         &config.influxdb.token,
-        HISTORY_LOOKBACK_DAYS,
+        if run_backtest {
+            predictor::BACKTEST_HISTORY_DAYS
+        } else {
+            HISTORY_LOOKBACK_DAYS
+        },
     )
     .await?;
 
@@ -196,7 +200,7 @@ async fn refresh_model_and_backtest(
         } else {
             for r in &reports {
                 info!(
-                    "Backtest [{}] (last {}d, {} filled): MAE={:.1}m MedAE={:.1}m Bias={:+.1}m P90={:.1}m FillAcc={:.0}%",
+                    "Backtest [{}] (last {}d, {} filled): MAE={:.1}m MedAE={:.1}m Bias={:+.1}m P90={:.1}m FillAcc={:.0}% | {}",
                     r.checkpoint_label,
                     r.sample_days,
                     r.filled_days,
@@ -204,7 +208,8 @@ async fn refresh_model_and_backtest(
                     r.medae_mins,
                     r.bias_mins,
                     r.p90_abs_err_mins,
-                    r.fill_acc * 100.0
+                    r.fill_acc * 100.0,
+                    r.diagnostics()
                 );
             }
             if write_backtest {
@@ -405,14 +410,18 @@ async fn main() -> Result<()> {
             &config.influxdb.org,
             &config.influxdb.bucket,
             &config.influxdb.token,
-            HISTORY_LOOKBACK_DAYS,
+            predictor::BACKTEST_HISTORY_DAYS,
         )
         .await?;
-        println!("Loaded {} non-holiday workdays (last {}d)", days.len(), HISTORY_LOOKBACK_DAYS);
+        println!(
+            "Loaded {} non-holiday workdays (last {}d)",
+            days.len(),
+            predictor::BACKTEST_HISTORY_DAYS
+        );
         let reports = run_causal_backtest(&days, BACKTEST_EVAL_DAYS);
         for r in &reports {
             println!(
-                "  {} | days={:2} filled={:2} | MAE={:4.1}m MedAE={:4.1}m Bias={:+5.1}m P90={:4.1}m | FillAcc={:5.1}%",
+                "  {} | days={:2} filled={:2} | MAE={:4.1}m MedAE={:4.1}m Bias={:+5.1}m P90={:4.1}m | FillAcc={:5.1}% | {}",
                 r.checkpoint_label,
                 r.sample_days,
                 r.filled_days,
@@ -420,7 +429,8 @@ async fn main() -> Result<()> {
                 r.medae_mins,
                 r.bias_mins,
                 r.p90_abs_err_mins,
-                r.fill_acc * 100.0
+                r.fill_acc * 100.0,
+                r.diagnostics()
             );
         }
         if write_bt && !reports.is_empty() {

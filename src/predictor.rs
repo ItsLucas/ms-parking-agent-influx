@@ -16,9 +16,10 @@ pub const GRID_LEN: usize = END_MIN - START_MIN + 1;
 
 pub const HISTORY_LOOKBACK_DAYS: i64 = 90;
 pub const HALF_LIFE_DAYS: f64 = 42.0;
+pub const BACKTEST_HISTORY_DAYS: i64 = HISTORY_LOOKBACK_DAYS + 45; // warm-up only; each fit still uses 90d
 pub const BACKTEST_EVAL_DAYS: usize = 20;
 pub const BACKTEST_MIN_TRAIN_DAYS: usize = 15;
-pub const BACKTEST_CHECKPOINTS: [usize; 4] = [8 * 60 + 30, 9 * 60, 9 * 60 + 15, 9 * 60 + 30];
+pub const BACKTEST_CHECKPOINTS: [usize; 5] = [8 * 60 + 30, 9 * 60, 9 * 60 + 15, 9 * 60 + 30, 9 * 60 + 45];
 const MAX_SMOOTHED_STEP_DROP: f64 = 60.0; // physically impossible 1-min drop after 3-min median despike (catches stuck-sensor cliffs)
 const LOCAL_RATE_WINDOW_MINS: usize = 10;
 const LOCAL_RATE_MIN_SPAN_SECS: i64 = 5 * 60;
@@ -34,6 +35,7 @@ pub struct DayCurve {
     pub date: NaiveDate,
     pub weekday: Weekday,
     pub curve: Vec<f64>,         // causal 3-min median smoothed, len = GRID_LEN
+    pub live: Vec<Option<(f64, Option<f64>)>>, // observed (smoothed spaces, rate); gaps stay absent
     pub full_min: Option<usize>, // first minute <= 0 in raw series
 }
 
@@ -48,6 +50,7 @@ pub struct GroupTemplate {
 pub struct PredictorModel {
     pub built_date: NaiveDate,
     pub total_workdays: usize,
+    bands: Vec<Option<(f64, f64)>>, // minute-specific residual offsets, Mon–Thu
     pub groups: [GroupTemplate; 3], // 0: Mon-Wed, 1: Thu, 2: Fri
 }
 
@@ -72,6 +75,27 @@ pub struct BacktestCheckpointReport {
     pub bias_mins: f64, // mean(pred - actual); persistent positive bias indicates faster fill (e.g. RTO4)
     pub p90_abs_err_mins: f64,
     pub fill_acc: f64,
+    pub brier_score: f64,
+    pub interval_days: usize,
+    pub calibrated_days: usize,
+    pub interval_coverage: Option<f64>,
+    pub mean_width_mins: Option<f64>,
+    pub missing_eta_rate: Option<f64>, // conditional on subsequently filling
+}
+
+impl BacktestCheckpointReport {
+    pub fn diagnostics(&self) -> String {
+        let fmt = |v: Option<f64>| v.map_or_else(|| "n/a".to_string(), |x| format!("{x:.3}"));
+        format!(
+            "Brier={:.3} coverage={} width={}m missingETA={} calibrated={}/{}",
+            self.brier_score,
+            fmt(self.interval_coverage),
+            fmt(self.mean_width_mins),
+            fmt(self.missing_eta_rate),
+            self.calibrated_days,
+            self.interval_days
+        )
+    }
 }
 
 #[derive(Debug, Default)]
@@ -256,7 +280,7 @@ pub fn parse_flux_csv(csv_text: &str) -> Vec<(DateTime<Utc>, f64)> {
     out
 }
 
-/// Fetch 1-minute downsampled history for `TARGET_LOCATION` over the past `lookback_days`.
+/// Fetch timestamp-preserving history for `TARGET_LOCATION` over the past `lookback_days`.
 /// Chunks into 30-day windows so each Flux query stays fast and bounded.
 pub async fn fetch_history_curves(
     http: &reqwest::Client,
@@ -269,19 +293,31 @@ pub async fn fetch_history_curves(
     let query_url = format!("{}/api/v2/query", influx_url.trim_end_matches('/'));
     let mut raw_points: Vec<(DateTime<Utc>, f64)> = Vec::new();
 
+    // Pin chunk boundaries: relative now() evaluated per query can duplicate ticks.
+    let now = Utc::now();
+    let midnight = now
+        .with_timezone(&Shanghai)
+        .date_naive()
+        .and_time(chrono::NaiveTime::MIN)
+        .and_local_timezone(Shanghai)
+        .single()
+        .context("ambiguous history boundary")?
+        .with_timezone(&Utc);
     let mut start_d = lookback_days;
     while start_d > 0 {
         let stop_d = (start_d - 30).max(0);
-        let stop_expr = if stop_d > 0 {
-            format!("-{}d", stop_d)
+        let start =
+            (midnight - ChronoDuration::days(start_d)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let stop = if stop_d == 0 {
+            now
         } else {
-            "now()".to_string()
+            midnight - ChronoDuration::days(stop_d)
         };
+        let stop_expr = stop.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let flux = format!(
             r#"from(bucket: "{bucket}")
-  |> range(start: -{start_d}d, stop: {stop_expr})
+  |> range(start: {start}, stop: {stop_expr})
   |> filter(fn: (r) => r._measurement == "parking_spaces" and r._field == "free_spaces" and r.location == "{TARGET_LOCATION}")
-  |> aggregateWindow(every: 1m, fn: min, createEmpty: false)
   |> keep(columns: ["_time", "_value"])"#
         );
 
@@ -310,12 +346,18 @@ pub async fn fetch_history_curves(
         start_d = stop_d;
     }
 
-    Ok(build_day_curves(&raw_points))
+    // Never score a partial morning as an unfilled day on restart.
+    let local = now.with_timezone(&Shanghai);
+    let mut days = build_day_curves(&raw_points);
+    if (local.hour() * 60 + local.minute()) as usize <= END_MIN {
+        days.retain(|d| d.date < local.date_naive());
+    }
+    Ok(days)
 }
 
 /// Convert raw `(UTC timestamp, free_spaces)` samples into cleaned non-holiday workday curves.
 pub fn build_day_curves(points: &[(DateTime<Utc>, f64)]) -> Vec<DayCurve> {
-    let mut by_date: BTreeMap<NaiveDate, Vec<(usize, f64)>> = BTreeMap::new();
+    let mut by_date: BTreeMap<NaiveDate, Vec<(DateTime<Utc>, f64)>> = BTreeMap::new();
     for &(utc_ts, val) in points {
         if !val.is_finite() {
             continue;
@@ -326,15 +368,35 @@ pub fn build_day_curves(points: &[(DateTime<Utc>, f64)]) -> Vec<DayCurve> {
             continue;
         }
         let m = (sh.hour() * 60 + sh.minute()) as usize;
-        if (START_MIN..=END_MIN).contains(&m) {
-            by_date.entry(sh.date_naive()).or_default().push((m - START_MIN, val));
+        if (START_MIN - 1..=END_MIN).contains(&m) {
+            by_date.entry(sh.date_naive()).or_default().push((utc_ts, val));
         }
     }
 
     let mut days = Vec::new();
-    for (date, entries) in by_date {
+    for (date, mut entries) in by_date {
         let mut grid: Vec<Option<f64>> = vec![None; GRID_LEN];
-        for (idx, val) in entries {
+        // Keep inference strictly causal even across gaps and out-of-order Flux tables.
+        entries.sort_by_key(|p| p.0);
+        let mut tracker = LiveTracker::default();
+        let mut live = vec![None; GRID_LEN];
+        let mut full_min = None;
+        for (ts, val) in entries {
+            let sh = ts.with_timezone(&Shanghai);
+            let minute = (sh.hour() * 60 + sh.minute()) as usize;
+            if minute >= START_MIN && val <= 0.0 && full_min.is_none() {
+                full_min = Some(minute);
+            }
+            if minute >= START_MIN + REF_START_IDX {
+                let free = tracker.record(sh, val as i64);
+                live[minute - START_MIN] = Some((free, tracker.recent_drop_rate_per_min(ts.timestamp())));
+            }
+            // Reproduce Flux aggregateWindow(every:1m, fn:min)'s _stop label
+            // only for the existing training template, never for observations or truth.
+            if minute == END_MIN {
+                continue;
+            }
+            let idx = minute + 1 - START_MIN;
             grid[idx] = Some(match grid[idx] {
                 Some(prev) => prev.min(val),
                 None => val,
@@ -369,15 +431,11 @@ pub fn build_day_curves(points: &[(DateTime<Utc>, f64)]) -> Vec<DayCurve> {
             continue; // skip stuck-sensor / scraper-stall cliff days
         }
 
-        let full_min = raw
-            .iter()
-            .position(|&v| v <= 0.0)
-            .map(|idx| START_MIN + idx);
-
         days.push(DayCurve {
             date,
             weekday: date.weekday(),
             curve: smoothed,
+            live,
             full_min,
         });
     }
@@ -517,7 +575,76 @@ fn build_group_template(
     }
 }
 
+const MIN_RESIDUALS: usize = 15;
+const MAX_RESIDUALS: usize = 20;
+
+#[derive(Default, Clone)]
+struct Residuals(VecDeque<f64>);
+
+impl Residuals {
+    fn push(&mut self, error: f64) {
+        if self.0.len() == MAX_RESIDUALS {
+            self.0.pop_front();
+        }
+        self.0.push_back(error);
+    }
+
+    fn offsets(&self) -> Option<(f64, f64)> {
+        if self.0.len() < MIN_RESIDUALS {
+            return None;
+        }
+        let mut v: Vec<_> = self.0.iter().copied().collect();
+        let lo = percentile_in_place(&mut v, 0.2)?;
+        let hi = percentile_in_place(&mut v, 0.8)?;
+        Some((lo.min(0.0), hi.max(0.0)))
+    }
+}
+
+// Chronological day slices. Refit once per prior day, never recursively and never per tick.
+// A synthetic day without timestamped observations still contributes to template fitting.
+fn train_for_minutes(
+    days: &[DayCurve],
+    ref_date: NaiveDate,
+    minutes: impl Iterator<Item = usize> + Clone,
+) -> Option<PredictorModel> {
+    let mut model = train_base(days, ref_date)?;
+    let end = days.partition_point(|d| d.date < ref_date);
+    let start = days[..end].partition_point(|d| (ref_date - d.date).num_days() > HISTORY_LOOKBACK_DAYS);
+    let history = &days[start..end];
+    let mut pools = vec![Residuals::default(); GRID_LEN];
+    for (idx, day) in history.iter().enumerate().skip(BACKTEST_MIN_TRAIN_DAYS) {
+        let Some(actual) = day.full_min else {
+            continue;
+        };
+        if day.weekday == Weekday::Fri {
+            continue;
+        }
+        let Some(prior) = train_base(&history[..idx], day.date) else {
+            continue;
+        };
+        for minute in minutes.clone().take_while(|&m| m < actual) {
+            let i = minute - START_MIN;
+            let Some(&(free, rate)) = day.live.get(i).and_then(Option::as_ref) else {
+                continue;
+            };
+            if free > 0.0
+                && let Some(eta) = prior
+                    .predict_at(day.weekday, minute, free, None, rate)
+                    .and_then(|p| p.predicted_full_min)
+            {
+                pools[i].push(actual as f64 - eta);
+            }
+        }
+    }
+    model.bands = pools.iter().map(Residuals::offsets).collect();
+    Some(model)
+}
+
 pub fn train_model(days: &[DayCurve], ref_date: NaiveDate) -> Option<PredictorModel> {
+    train_for_minutes(days, ref_date, START_MIN + REF_START_IDX..=END_MIN)
+}
+
+fn train_base(days: &[DayCurve], ref_date: NaiveDate) -> Option<PredictorModel> {
     let recent: Vec<&DayCurve> = days
         .iter()
         .filter(|d| d.date < ref_date && (ref_date - d.date).num_days() <= HISTORY_LOOKBACK_DAYS)
@@ -544,6 +671,7 @@ pub fn train_model(days: &[DayCurve], ref_date: NaiveDate) -> Option<PredictorMo
     Some(PredictorModel {
         built_date: ref_date,
         total_workdays: recent.len(),
+        bands: Vec::new(),
         groups: groups.try_into().ok()?,
     })
 }
@@ -657,6 +785,18 @@ impl PredictorModel {
 
         // Use ensemble conditional median so P20 <= pred <= P80 always holds and flat midday plateaus can't cause wild jumps.
         let pred_min = p50_ens.or(point_min);
+        // Friday has a distinct, heavily censored demand distribution. Keep its ensemble.
+        let (p20, p80) = match (weekday, pred_min, self.bands.get(t_i)) {
+            (Weekday::Mon | Weekday::Tue | Weekday::Wed | Weekday::Thu, Some(eta), Some(Some((lo, hi)))) =>
+            // Guard against collapsing ensemble spread, not a claim of exact quantiles.
+            {
+                (
+                    Some((eta + lo).min(p20.unwrap_or(eta)).max(min_of_day as f64)),
+                    Some((eta + hi).max(p80.unwrap_or(eta)).min(END_MIN as f64)),
+                )
+            }
+            _ => (p20, p80),
+        };
         let remaining_mins = pred_min.map(|m| (m - min_of_day as f64).max(0.0));
 
         Some(Prediction {
@@ -736,40 +876,58 @@ pub fn run_causal_backtest(days: &[DayCurve], eval_days: usize) -> Vec<BacktestC
         .saturating_sub(eval_days)
         .max(BACKTEST_MIN_TRAIN_DAYS);
 
+    let mut rows = BTreeMap::new();
+    for (idx, day) in days.iter().enumerate().skip(start_idx) {
+        let Some(model) = train_for_minutes(&days[..idx], day.date, BACKTEST_CHECKPOINTS.into_iter()) else {
+            continue;
+        };
+        if model.total_workdays < BACKTEST_MIN_TRAIN_DAYS {
+            continue;
+        }
+        for cp in BACKTEST_CHECKPOINTS {
+            if day.full_min.is_some_and(|m| m <= cp) {
+                continue;
+            }
+            let i = cp - START_MIN;
+            let Some(&(free, rate)) = day.live.get(i).and_then(Option::as_ref) else {
+                continue;
+            };
+            if free <= 0.0 {
+                continue;
+            }
+            let Some(p) = model.predict_at(day.weekday, cp, free, None, rate) else {
+                continue;
+            };
+            let calibrated = day.weekday != Weekday::Fri && model.bands[i].is_some();
+            rows.entry(cp)
+                .or_insert_with(Vec::new)
+                .push((day.full_min, p, calibrated));
+        }
+    }
     let mut reports = Vec::new();
-    for &cp in &BACKTEST_CHECKPOINTS {
-        let t_i = cp - START_MIN;
+    for (cp, samples) in rows {
         let mut abs_errs = Vec::new();
         let mut signed_errs = Vec::new();
         let mut fill_hits = 0usize;
-        let mut fill_total = 0usize;
-
-        for idx in start_idx..days.len() {
-            let today = &days[idx];
-            let s_now = today.curve[t_i];
-            if s_now <= 0.0 {
-                continue;
+        let fill_total = samples.len();
+        let (mut actual_days, mut interval_days, mut calibrated_days, mut covered) =
+            (0usize, 0usize, 0usize, 0usize);
+        let (mut brier, mut width) = (0.0, 0.0);
+        for (actual, pred, calibrated) in samples {
+            let actual_filled = actual.is_some();
+            actual_days += usize::from(actual_filled);
+            brier += (pred.will_fill_prob - f64::from(actual_filled)).powi(2);
+            if let (Some(m), Some(lo), Some(hi)) = (actual, pred.p20_full_min, pred.p80_full_min) {
+                interval_days += 1;
+                calibrated_days += usize::from(calibrated);
+                width += hi - lo;
+                covered += usize::from((lo..=hi).contains(&(m as f64)));
             }
-            let Some(model) = train_model(&days[..idx], today.date) else {
-                continue;
-            };
-            let obs_rate = if t_i >= REF_START_IDX + LOCAL_RATE_WINDOW_MINS {
-                let prev = today.curve[t_i - LOCAL_RATE_WINDOW_MINS];
-                Some(((prev - s_now) / LOCAL_RATE_WINDOW_MINS as f64).max(0.0))
-            } else {
-                None
-            };
-            let Some(pred) = model.predict_at(today.weekday, cp, s_now, None, obs_rate) else {
-                continue;
-            };
-
-            let actual_filled = today.full_min.is_some();
-            fill_total += 1;
             if (pred.will_fill_prob >= 0.5) == actual_filled {
                 fill_hits += 1;
             }
 
-            if let (Some(actual_m), Some(pred_m)) = (today.full_min, pred.predicted_full_min)
+            if let (Some(actual_m), Some(pred_m)) = (actual, pred.predicted_full_min)
                 && actual_m > cp
             {
                 let err = pred_m - actual_m as f64;
@@ -778,9 +936,6 @@ pub fn run_causal_backtest(days: &[DayCurve], eval_days: usize) -> Vec<BacktestC
             }
         }
 
-        if fill_total == 0 {
-            continue;
-        }
         let filled_days = abs_errs.len();
         let mae_mins = if filled_days > 0 {
             abs_errs.iter().sum::<f64>() / filled_days as f64
@@ -805,6 +960,13 @@ pub fn run_causal_backtest(days: &[DayCurve], eval_days: usize) -> Vec<BacktestC
             bias_mins,
             p90_abs_err_mins,
             fill_acc,
+            brier_score: brier / fill_total as f64,
+            interval_days,
+            calibrated_days,
+            interval_coverage: (interval_days > 0).then(|| covered as f64 / interval_days as f64),
+            mean_width_mins: (interval_days > 0).then(|| width / interval_days as f64),
+            missing_eta_rate: (actual_days > 0)
+                .then(|| (actual_days - filled_days) as f64 / actual_days as f64),
         });
     }
     reports
@@ -819,7 +981,7 @@ pub fn backtest_to_datapoints(
         .ok_or_else(|| anyhow!("timestamp out of range"))?;
     let mut pts = Vec::with_capacity(reports.len());
     for r in reports {
-        let dp = DataPoint::builder("parking_prediction_backtest")
+        let mut dp = DataPoint::builder("parking_prediction_backtest")
             .tag("location", TARGET_LOCATION)
             .tag("model", MODEL_NAME)
             .tag("checkpoint", r.checkpoint_label.as_str())
@@ -830,6 +992,19 @@ pub fn backtest_to_datapoints(
             .field("fill_acc", r.fill_acc)
             .field("sample_days", r.sample_days as i64)
             .field("filled_days", r.filled_days as i64)
+            .field("interval_days", r.interval_days as i64)
+            .field("calibrated_days", r.calibrated_days as i64)
+            .field("brier_score", r.brier_score);
+        for (field, value) in [
+            ("interval_coverage", r.interval_coverage),
+            ("mean_width_mins", r.mean_width_mins),
+            ("missing_eta_rate", r.missing_eta_rate),
+        ] {
+            if let Some(v) = value {
+                dp = dp.field(field, v);
+            }
+        }
+        let dp = dp
             .timestamp(ts_ns)
             .build()
             .map_err(|e| anyhow!("Failed to build backtest DataPoint: {e}"))?;
@@ -886,6 +1061,7 @@ mod tests {
                 date: dt,
                 weekday: dt.weekday(),
                 curve,
+                live: Vec::new(),
                 full_min: Some(START_MIN + REF_START_IDX + 120),
             });
         }
@@ -949,6 +1125,7 @@ mod tests {
         let model = PredictorModel {
             built_date: NaiveDate::from_ymd_opt(2026, 11, 26).unwrap(),
             total_workdays: 6,
+            bands: Vec::new(),
             groups: [tpl.clone(), tpl.clone(), tpl],
         };
 
@@ -1033,6 +1210,7 @@ mod tests {
         let model = PredictorModel {
             built_date: NaiveDate::from_ymd_opt(2026, 12, 7).unwrap(),
             total_workdays: 5,
+            bands: Vec::new(),
             groups: [tpl.clone(), tpl.clone(), tpl],
         };
 
@@ -1060,5 +1238,123 @@ mod tests {
             fast < base - 10.0,
             "expected fast ({fast:.1}) to be >10m earlier than base ({base:.1})"
         );
+    }
+
+    #[test]
+    fn rolling_bands_require_prior_errors_and_keep_eta_inside() {
+        let mut r = Residuals::default();
+        for _ in 0..14 {
+            r.push(8.0);
+        }
+        assert_eq!(r.offsets(), None);
+        r.push(8.0);
+        assert_eq!(r.offsets(), Some((0.0, 8.0)));
+        for _ in 0..20 {
+            r.push(-4.0);
+        }
+        assert_eq!(r.offsets(), Some((-4.0, 0.0)));
+        assert_eq!(BACKTEST_CHECKPOINTS.last(), Some(&585));
+    }
+
+    #[test]
+    fn history_uses_real_ticks_and_never_interpolates_forecasts() {
+        let start = Shanghai
+            .with_ymd_and_hms(2026, 11, 9, 7, 0, 0)
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut pts: Vec<_> = (0..=330)
+            .filter(|&i| i != 120)
+            .map(|i| {
+                (
+                    start + ChronoDuration::minutes(i),
+                    (480.0 - 4.0 * (i - 30).max(0) as f64).max(0.0),
+                )
+            })
+            .collect();
+        pts.reverse();
+        let d = build_day_curves(&pts).remove(0);
+        assert_eq!(d.full_min, Some(570));
+        assert_eq!(d.curve[119], 132.0); // legacy window end + causal median
+        assert_eq!(d.live[120], None);
+        assert_eq!(d.live[119], Some((130.0, Some(4.0))));
+    }
+
+    #[test]
+    fn calibrated_replay_is_causal_and_missing_minutes_are_not_scored() {
+        let start = NaiveDate::from_ymd_opt(2026, 7, 6).unwrap();
+        let mut days = Vec::new();
+        for n in 0..60 {
+            let date = start + ChronoDuration::days(n);
+            if !is_weekday(date.weekday()) {
+                continue;
+            }
+            let mut live = vec![None; GRID_LEN];
+            live[540 - START_MIN] = Some((80.0, Some(4.0)));
+            days.push(DayCurve {
+                date,
+                weekday: date.weekday(),
+                live,
+                curve: (0..GRID_LEN)
+                    .map(|i| (480.0 - 4.0 * i.saturating_sub(30) as f64).max(0.0))
+                    .collect(),
+                full_min: Some(570),
+            });
+        }
+        let date = days.last().unwrap().date;
+        let model = train_model(&days, date).unwrap();
+        let predict = |m: &PredictorModel, wd| m.predict_at(wd, 540, 80.0, None, Some(4.0)).unwrap();
+        let p = predict(&model, Weekday::Mon);
+        assert_eq!(p.predicted_full_min, Some(560.0));
+        assert_eq!(p.p20_full_min, Some(560.0));
+        assert_eq!(p.p80_full_min, Some(570.0));
+        assert_eq!(predict(&model, Weekday::Fri).p80_full_min, Some(560.0));
+        days.last_mut().unwrap().full_min = Some(700);
+        assert_eq!(train_model(&days, date).unwrap().bands, model.bands);
+        let reports = run_causal_backtest(&days, 1);
+        assert_eq!(reports.len(), 1);
+        let r = &reports[0];
+        assert_eq!(r.checkpoint_label, "09:00");
+        assert_eq!(r.brier_score, 0.0);
+        assert_eq!(r.interval_coverage, Some(0.0));
+        assert_eq!(r.mean_width_mins, Some(10.0));
+        assert_eq!(r.calibrated_days, 1);
+        assert_eq!(r.missing_eta_rate, Some(0.0));
+        // A missing ETA on an eventual fill must not silently improve coverage.
+        days.last_mut().unwrap().live[540 - START_MIN] = Some((1000., None));
+        let missed = run_causal_backtest(&days, 1).remove(0);
+        assert_eq!(missed.missing_eta_rate, Some(1.0));
+        assert_eq!(missed.brier_score, 1.0);
+        assert_eq!(missed.interval_coverage, None);
+        assert_eq!(missed.mean_width_mins, None);
+        days.last_mut().unwrap().full_min = None;
+        let unfilled = run_causal_backtest(&days, 1).remove(0);
+        assert_eq!(unfilled.missing_eta_rate, None);
+        assert_eq!(unfilled.brier_score, 0.0);
+    }
+
+    #[test]
+    fn residuals_never_narrow_the_ensemble_or_cross_the_horizon() {
+        let tpl = GroupTemplate {
+            r_smooth: vec![4.0; GRID_LEN],
+            sample_days: 3,
+            member_scales: vec![(0.5, 1.0), (1.0, 1.0), (2.0, 1.0)],
+        };
+        let mut model = PredictorModel {
+            built_date: NaiveDate::from_ymd_opt(2026, 9, 7).unwrap(),
+            total_workdays: 30,
+            groups: [tpl.clone(), tpl.clone(), tpl],
+            bands: vec![None; GRID_LEN],
+        };
+        let predict = |m: &PredictorModel| m.predict_at(Weekday::Mon, 540, 80., None, None).unwrap();
+        let raw = predict(&model);
+        model.bands[540 - START_MIN] = Some((-1., 1.));
+        let p = predict(&model);
+        assert_eq!(p.p20_full_min, raw.p20_full_min);
+        assert_eq!(p.p80_full_min, raw.p80_full_min);
+        model.bands[540 - START_MIN] = Some((-50., 300.));
+        let p = predict(&model);
+        assert_eq!((p.p20_full_min, p.p80_full_min), (Some(540.), Some(750.)));
+        assert_eq!(p.predicted_full_min, raw.predicted_full_min);
+        assert_eq!(p.will_fill_prob, raw.will_fill_prob);
     }
 }
