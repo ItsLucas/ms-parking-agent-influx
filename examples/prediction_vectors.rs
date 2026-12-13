@@ -18,6 +18,7 @@ fn main() {
                 date,
                 weekday: date.weekday(),
                 curve,
+                live: Vec::new(),
                 full_min: Some(START_MIN + REF_START_IDX + 120),
             }
         })
@@ -31,7 +32,7 @@ fn main() {
         (560, 8., Some(550), None),
         (745, 120., None, None),
     ];
-    let vectors: Vec<_> = cases
+    let mut vectors: Vec<_> = cases
         .into_iter()
         .map(|(minute, free, lock, rate)| {
             let p = model
@@ -44,5 +45,32 @@ fn main() {
             }})
         })
         .collect();
+    // A second history exercises the warm calibration path instead of only cold fallback.
+    let history: Vec<_> = (0..56)
+        .map(|i| base + Duration::days(i))
+        .filter(|date| predictor::is_weekday(date.weekday()))
+        .map(|date| {
+            let mut d = days[0].clone();
+            d.date = date;
+            d.weekday = date.weekday();
+            d.live = vec![None; GRID_LEN];
+            d.live[540 - START_MIN] = Some((80., Some(4.)));
+            d
+        })
+        .collect();
+    let warm = train_model(&history, base + Duration::days(56)).unwrap();
+    let p = warm
+        .predict_at(Weekday::Mon, 540, 80., None, Some(4.))
+        .unwrap();
+    assert!(p.p80_full_min.unwrap() > p.predicted_full_min.unwrap());
+    vectors.push(json!({
+        "training": {"start":"2026-09-07", "calendarDays":56, "weekdaysOnly":true,
+            "liveAtMinute":540, "smoothedFree":80, "rate":4},
+        "args":[1,540,80,null,4], "expected":{
+            "willFillProb":p.will_fill_prob, "isFull":p.is_full,
+            "predictedFullMin":p.predicted_full_min, "remainingMins":p.remaining_mins,
+            "p20FullMin":p.p20_full_min, "p80FullMin":p.p80_full_min
+        }
+    }));
     println!("{}", json!(vectors));
 }
